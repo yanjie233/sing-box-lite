@@ -1,6 +1,6 @@
 #!/bin/sh
 # sing-box-lite: VLESS-Reality + Hysteria2 one-click installer and manager
-SCRIPT_VERSION="3.5.1"
+SCRIPT_VERSION="3.6.0"
 REMOTE_SCRIPT_URL="${REMOTE_SCRIPT_URL:-https://raw.githubusercontent.com/yanjie233/sing-box-lite/main/install-singbox-lite.sh}"
 set -eu
 CONFIG_DIR="/etc/sing-box"
@@ -18,11 +18,14 @@ REALITY_SERVICE="sing-box-reality"
 HY2_SERVICE="sing-box-hysteria2"
 REALITY_SNI_ALT="bing.com"
 REALITY_SNI_ALT2="tools.yanjie233.top"
+REALITY_SNI_ALT3="deb.debian.org"
 DEFAULT_REALITY_SNI="academy.nvidia.com"
 REALITY_SNI_FROM_ENV=0
 if [ -n "${REALITY_SNI:-}" ]; then REALITY_SNI_FROM_ENV=1; fi
 REALITY_SNI="${REALITY_SNI:-$DEFAULT_REALITY_SNI}"
 HY2_SNI="${HY2_SNI:-www.example.com}"
+# 用 ${VAR-default}：显式传空值可关闭伪装，不传则用默认站点
+HY2_MASQUERADE="${HY2_MASQUERADE-https://news.ycombinator.com/}"
 REALITY_FINGERPRINT="${REALITY_FINGERPRINT:-firefox}"
 NODE_REGION_CODE_ENV="${NODE_REGION_CODE:-}"
 NODE_REGION_CODE="${NODE_REGION_CODE:-}"
@@ -32,6 +35,13 @@ NODE_NAME_EXTRA_ENV="${NODE_NAME_EXTRA:-}"
 NODE_NAME_EXTRA="${NODE_NAME_EXTRA:-}"
 DEFAULT_REALITY_PORT="55667"
 DEFAULT_HY2_PORT="55668"
+# 限速按用户侧方向命名：上传=客户端→服务器，下载=服务器→客户端
+DEFAULT_HY2_UPLOAD_MBPS="50"
+DEFAULT_HY2_DOWNLOAD_MBPS="150"
+HY2_UPLOAD_MBPS="${HY2_UPLOAD_MBPS:-}"
+HY2_DOWNLOAD_MBPS="${HY2_DOWNLOAD_MBPS:-}"
+HY2_BW_FROM_ENV=0
+if [ -n "$HY2_UPLOAD_MBPS" ] || [ -n "$HY2_DOWNLOAD_MBPS" ]; then HY2_BW_FROM_ENV=1; fi
 DEFAULT_ACME_HTTP_PORT="80"
 INSTALL_MODE="both"
 LISTEN_IPV6="0"
@@ -160,6 +170,28 @@ is_valid_port() {
     [ "${#1}" -le 5 ] || return 1
     [ "$1" -ge 1 ] && [ "$1" -le 65535 ]
 }
+is_valid_mbps() {
+    # Hysteria2 Brutal 限速值：1-100000 Mbps 的整数
+    case "${1:-}" in ''|*[!0-9]*) return 1 ;; esac
+    [ "${#1}" -le 6 ] || return 1
+    [ "$1" -ge 1 ] && [ "$1" -le 100000 ]
+}
+prompt_mbps() {
+    # prompt_mbps <标签> <默认值> <当前值>
+    label="$1"; default="$2"; current="$3"
+    while :; do
+        if [ -n "$current" ]; then
+            printf '%s（回车保持当前 %s Mbps）：' "$label" "$current" >&2
+        else
+            printf '%s（回车使用默认 %s Mbps）：' "$label" "$default" >&2
+        fi
+        read -r value || value=''
+        [ -n "$value" ] || value="${current:-$default}"
+        if is_valid_mbps "$value"; then printf '%s' "$value"; return 0; fi
+        warn "无效带宽「$value」，请输入 1-100000 的整数（Mbps）。"
+        current=''
+    done
+}
 
 
 is_protocol_enabled() {
@@ -224,6 +256,8 @@ load_state() {
     CERT_DOMAIN="$(read_state_value CERT_DOMAIN)"
     CERT_HTTP_PORT="$(read_state_value CERT_HTTP_PORT)"
     _v="$(read_state_value HY2_SNI)"; if [ -n "$_v" ]; then HY2_SNI="$_v"; fi
+    _v="$(read_state_value HY2_UPLOAD_MBPS)"; if [ -n "$_v" ]; then HY2_UPLOAD_MBPS="$_v"; fi
+    _v="$(read_state_value HY2_DOWNLOAD_MBPS)"; if [ -n "$_v" ]; then HY2_DOWNLOAD_MBPS="$_v"; fi
     return 0
 }
 show_status_summary() {
@@ -309,6 +343,41 @@ all_service_action() {
     fi
     [ "$rc" -eq 0 ]
 }
+change_hy2_bandwidth() {
+    # 只改限速，不重新生成密钥/证书/密码：直接改现有配置中的 up_mbps / down_mbps
+    [ -f "$STATE_FILE" ] || { warn '尚未安装，请先执行安装。'; return 1; }
+    load_state || true
+    if ! is_protocol_enabled hy2 || [ ! -f "$HY2_CONFIG_FILE" ]; then
+        warn '未安装 Hysteria2，无法修改限速。'; return 1
+    fi
+    printf '\n当前限速：上传 %s Mbps / 下载 %s Mbps\n' \
+        "${HY2_UPLOAD_MBPS:-$DEFAULT_HY2_UPLOAD_MBPS}" "${HY2_DOWNLOAD_MBPS:-$DEFAULT_HY2_DOWNLOAD_MBPS}" >&2
+    prompt_hy2_bandwidth
+    # 服务端：up_mbps = 客户端下载，down_mbps = 客户端上传
+    for cfg in "$HY2_CONFIG_FILE" "$CONFIG_FILE"; do
+        [ -f "$cfg" ] || continue
+        if grep -q '"type": "hysteria2"' "$cfg"; then
+            sed -i -e "s/\"up_mbps\": [0-9]\+/\"up_mbps\": $HY2_DOWNLOAD_MBPS/" \
+                   -e "s/\"down_mbps\": [0-9]\+/\"down_mbps\": $HY2_UPLOAD_MBPS/" "$cfg"
+        fi
+    done
+    for cfg in "$CLIENT_DIR"/hysteria2.json "$CLIENT_DIR"/hysteria2-*.json; do
+        [ -f "$cfg" ] || continue
+        sed -i -e "s/\"up_mbps\": [0-9]\+/\"up_mbps\": $HY2_UPLOAD_MBPS/" \
+               -e "s/\"down_mbps\": [0-9]\+/\"down_mbps\": $HY2_DOWNLOAD_MBPS/" "$cfg"
+    done
+    if [ -f "$CLIENT_DIR/links.txt" ]; then
+        sed -i "s/限速 上传 [0-9]* \/ 下载 [0-9]* Mbps/限速 上传 $HY2_UPLOAD_MBPS \/ 下载 $HY2_DOWNLOAD_MBPS Mbps/g" "$CLIENT_DIR/links.txt"
+    fi
+    # 状态文件同步
+    if [ -f "$STATE_FILE" ]; then
+        sed -i -e "s/^HY2_UPLOAD_MBPS=.*/HY2_UPLOAD_MBPS=$HY2_UPLOAD_MBPS/" \
+               -e "s/^HY2_DOWNLOAD_MBPS=.*/HY2_DOWNLOAD_MBPS=$HY2_DOWNLOAD_MBPS/" "$STATE_FILE"
+    fi
+    print_ok "限速已更新：上传 $HY2_UPLOAD_MBPS Mbps / 下载 $HY2_DOWNLOAD_MBPS Mbps"
+    service_action "$HY2_SERVICE" restart >/dev/null 2>&1 && print_ok 'Hysteria2 已重启' || warn '请手动重启 Hysteria2 服务使新限速生效。'
+    return 0
+}
 manage_services() {
     [ "$(id -u)" -eq 0 ] || { warn '管理服务请使用 root 运行。'; return 1; }
     if [ ! -f "$STATE_FILE" ]; then warn '尚未安装，请先执行安装。'; return 1; fi
@@ -319,6 +388,7 @@ manage_services() {
         printf '  1) 开启 Reality       2) 关闭 Reality       3) 重启 Reality\n'
         printf '  4) 开启 Hysteria2     5) 关闭 Hysteria2     6) 重启 Hysteria2\n'
         printf '  7) 开启全部           8) 关闭全部           9) 重启全部\n'
+        printf ' 10) 修改 Hysteria2 限速\n'
         printf '  0) 返回上一级菜单\n'
         printf '请选择操作：' >&2
         read -r choice || return 0
@@ -332,6 +402,7 @@ manage_services() {
             7) all_service_action start || true ;;
             8) all_service_action stop || true ;;
             9) all_service_action restart || true ;;
+            10) change_hy2_bandwidth || true ;;
             0) return 0 ;;
             *) warn '无效选项。' ;;
         esac
@@ -972,14 +1043,26 @@ write_reality_inbound() {
 EOF
 }
 write_hy2_inbound() {
+    # 认证失败/探测流量伪装成正常网站；不设置时 sing-box 只返回 404，特征明显。
+    if [ -n "$HY2_MASQUERADE" ]; then
+        masquerade_field=$(
+            printf ',\n      "masquerade": "%s"' "$HY2_MASQUERADE"
+        )
+    else
+        masquerade_field=''
+    fi
+    # Hysteria2 带宽是“本机发送/接收”：服务端发送 = 客户端下载，服务端接收 = 客户端上传。
+    # 用户填写的是客户端视角，因此 up_mbps 用下载值、down_mbps 用上传值。
     cat <<EOF
     {
       "type": "hysteria2",
       "tag": "hysteria2-in",
       "listen": "$(get_listen_addr)",
       "listen_port": $HY2_PORT,
+      "up_mbps": $HY2_DOWNLOAD_MBPS,
+      "down_mbps": $HY2_UPLOAD_MBPS,
       "users": [{"name": "default", "password": "$HY2_PASSWORD"}],
-      "tls": {"enabled": true, "server_name": "$HY2_SNI", "certificate_path": "$CERT_FILE", "key_path": "$KEY_FILE"}
+      "tls": {"enabled": true, "server_name": "$HY2_SNI", "alpn": ["h3"], "certificate_path": "$CERT_FILE", "key_path": "$KEY_FILE"}$masquerade_field
     }
 EOF
 }
@@ -1042,16 +1125,17 @@ EOF
         chmod 600 "$CLIENT_DIR/reality.json"
     fi
     if is_protocol_enabled hy2; then
-        insecure=0; query="sni=${HY2_SNI}"; note='受信证书，客户端 insecure=0'
-        if [ "$CERT_MODE" = self ]; then insecure=1; query="insecure=1&sni=${HY2_SNI}"; note='自签名证书，客户端必须允许 insecure=1'; fi
+        insecure=false; query="sni=${HY2_SNI}"; note='受信证书，客户端 insecure=false'
+        if [ "$CERT_MODE" = self ]; then insecure=true; query="insecure=1&sni=${HY2_SNI}"; note='自签名证书，客户端必须允许 insecure=1'; fi
         cat > "$CLIENT_DIR/hysteria2.json" <<EOF
 {
   "log": {"level": "warn"},
-  "outbounds": [{"type": "hysteria2", "tag": "proxy", "server": "$HOST_ADDR", "server_port": $HY2_PORT, "password": "$HY2_PASSWORD", "tls": {"enabled": true, "server_name": "$HY2_SNI", "insecure": $insecure}}]
+  "outbounds": [{"type": "hysteria2", "tag": "proxy", "server": "$HOST_ADDR", "server_port": $HY2_PORT, "up_mbps": $HY2_UPLOAD_MBPS, "down_mbps": $HY2_DOWNLOAD_MBPS, "password": "$HY2_PASSWORD", "tls": {"enabled": true, "server_name": "$HY2_SNI", "alpn": ["h3"], "insecure": $insecure}}]
 }
 EOF
         HY2_LINK="hysteria2://${HY2_PASSWORD}@${HOST_ADDR}:${HY2_PORT}/?${query}#${node_name}-Hy2-${MAIN_TAG}"
-        printf '# %s-Hy2-%s（%s）\n%s\n' "$node_name" "$MAIN_TAG" "$note" "$HY2_LINK" >> "$CLIENT_DIR/links.txt"
+        printf '# %s-Hy2-%s（%s；限速 上传 %s / 下载 %s Mbps，需客户端自行填写带宽）\n%s\n' \
+            "$node_name" "$MAIN_TAG" "$note" "$HY2_UPLOAD_MBPS" "$HY2_DOWNLOAD_MBPS" "$HY2_LINK" >> "$CLIENT_DIR/links.txt"
         chmod 600 "$CLIENT_DIR/hysteria2.json"
     fi
     if [ -n "$ALT_HOST" ]; then
@@ -1070,11 +1154,12 @@ EOF
             cat > "$CLIENT_DIR/hysteria2-$ALT_TAG.json" <<EOF
 {
   "log": {"level": "warn"},
-  "outbounds": [{"type": "hysteria2", "tag": "proxy", "server": "$ALT_IP", "server_port": $HY2_PORT, "password": "$HY2_PASSWORD", "tls": {"enabled": true, "server_name": "$HY2_SNI", "insecure": $insecure}}]
+  "outbounds": [{"type": "hysteria2", "tag": "proxy", "server": "$ALT_IP", "server_port": $HY2_PORT, "up_mbps": $HY2_UPLOAD_MBPS, "down_mbps": $HY2_DOWNLOAD_MBPS, "password": "$HY2_PASSWORD", "tls": {"enabled": true, "server_name": "$HY2_SNI", "alpn": ["h3"], "insecure": $insecure}}]
 }
 EOF
             HY2_ALT_LINK="hysteria2://${HY2_PASSWORD}@${ALT_HOST}:${HY2_PORT}/?${query}#${node_name}-Hy2-${ALT_TAG}"
-            printf '# %s-Hy2-%s（%s）\n%s\n\n' "$node_name" "$ALT_TAG" "$note" "$HY2_ALT_LINK" >> "$CLIENT_DIR/links.txt"
+            printf '# %s-Hy2-%s（%s；限速 上传 %s / 下载 %s Mbps，需客户端自行填写带宽）\n%s\n\n' \
+                "$node_name" "$ALT_TAG" "$note" "$HY2_UPLOAD_MBPS" "$HY2_DOWNLOAD_MBPS" "$HY2_ALT_LINK" >> "$CLIENT_DIR/links.txt"
             chmod 600 "$CLIENT_DIR/hysteria2-$ALT_TAG.json"
         fi
     fi
@@ -1205,6 +1290,8 @@ IP_FAMILY=$IP_FAMILY
 NODE_REGION_CODE=$NODE_REGION_CODE
 NODE_REGION_EMOJI=$NODE_REGION_EMOJI
 NODE_NAME_EXTRA=$NODE_NAME_EXTRA
+HY2_UPLOAD_MBPS=$HY2_UPLOAD_MBPS
+HY2_DOWNLOAD_MBPS=$HY2_DOWNLOAD_MBPS
 EOF
     chmod 600 "$STATE_FILE"
     {
@@ -1223,7 +1310,10 @@ EOF
         if is_protocol_enabled reality; then printf 'Reality TCP 端口: %s\n' "$REALITY_PORT"; fi
         if is_protocol_enabled hy2; then printf 'Hysteria2 UDP 端口: %s\n' "$HY2_PORT"; fi
         printf 'Reality SNI/握手站点: %s\n' "$REALITY_SNI"
-        if is_protocol_enabled hy2; then printf 'Hysteria2 SNI: %s\n' "$HY2_SNI"; fi
+        if is_protocol_enabled hy2; then
+            printf 'Hysteria2 SNI: %s\n' "$HY2_SNI"
+            printf '限速（Brutal）: 上传 %s Mbps / 下载 %s Mbps\n' "$HY2_UPLOAD_MBPS" "$HY2_DOWNLOAD_MBPS"
+        fi
         printf '证书模式: %s\n' "$CERT_MODE"
         if [ "$CERT_MODE" != self ]; then
             printf '证书验证端口: %s\n' "$CERT_HTTP_PORT"
@@ -1318,6 +1408,16 @@ prompt_port() {
         current=''
     done
 }
+prompt_hy2_bandwidth() {
+    # 上传/下载为客户端视角；回车沿用默认值或上次安装值
+    is_protocol_enabled hy2 || return 0
+    printf '\nHysteria2 限速（Brutal 拥塞控制，客户端视角）：\n' >&2
+    HY2_UPLOAD_MBPS="$(prompt_mbps '  上传限速' "$DEFAULT_HY2_UPLOAD_MBPS" "$HY2_UPLOAD_MBPS")"
+    HY2_DOWNLOAD_MBPS="$(prompt_mbps '  下载限速' "$DEFAULT_HY2_DOWNLOAD_MBPS" "$HY2_DOWNLOAD_MBPS")"
+    HY2_BW_ASKED=1
+    printf '  已设置：上传 %s Mbps / 下载 %s Mbps\n' "$HY2_UPLOAD_MBPS" "$HY2_DOWNLOAD_MBPS" >&2
+    return 0
+}
 prompt_install_options() {
     # 自定义安装：从状态文件回填上次使用的端口与证书设置
     load_state || true
@@ -1335,15 +1435,16 @@ prompt_install_options() {
     if is_protocol_enabled reality; then
         REALITY_PORT="$(prompt_port 'Reality TCP 端口' "$DEFAULT_REALITY_PORT" "$REALITY_PORT")"
         while :; do
-            printf '\nReality 握手域名：\n  1) %s（默认）\n  2) %s\n  3) %s\n  4) 自定义域名\n请选择（回车保持当前 %s）：\n' \
-                "$DEFAULT_REALITY_SNI" "$REALITY_SNI_ALT" "$REALITY_SNI_ALT2" "$REALITY_SNI" >&2
+            printf '\nReality 握手域名：\n  1) %s（默认）\n  2) %s\n  3) %s\n  4) %s\n  5) 自定义域名\n请选择（回车保持当前 %s）：\n' \
+                "$DEFAULT_REALITY_SNI" "$REALITY_SNI_ALT" "$REALITY_SNI_ALT2" "$REALITY_SNI_ALT3" "$REALITY_SNI" >&2
             read -r value || value=''
             case "$value" in
                 '') break ;;
                 1) REALITY_SNI="$DEFAULT_REALITY_SNI"; break ;;
                 2) REALITY_SNI="$REALITY_SNI_ALT"; break ;;
                 3) REALITY_SNI="$REALITY_SNI_ALT2"; break ;;
-                4)
+                4) REALITY_SNI="$REALITY_SNI_ALT3"; break ;;
+                5)
                     while :; do
                         printf '自定义握手域名（回车使用 %s）：' "$REALITY_SNI" >&2
                         read -r candidate || candidate=''
@@ -1355,7 +1456,7 @@ prompt_install_options() {
                 *)
                     # 单个字符按无效菜单项处理，其余按域名校验（也允许直接输入域名）
                     case "$value" in
-                        ?) warn '无效选项，请输入 1-4，或直接输入域名。' ;;
+                        ?) warn '无效选项，请输入 1-5，或直接输入域名。' ;;
                         *)
                             if validate_domain "$value"; then REALITY_SNI="$value"; break; fi
                             warn "域名格式无效：$value" ;;
@@ -1400,8 +1501,10 @@ prompt_install_options() {
                 *) warn '无效选项，请输入 1-3。' ;;
             esac
         done
+        prompt_hy2_bandwidth
     else
         HY2_PORT=''; CERT_MODE=self; CERT_DOMAIN=''; CERT_EMAIL=''
+        HY2_UPLOAD_MBPS=''; HY2_DOWNLOAD_MBPS=''
     fi
     return 0
 }
@@ -1418,6 +1521,11 @@ prepare_install() {
         esac
     fi
     INSTALL_STARTED=1
+    # 一键安装（SKIP_NODE_NAME_PROMPT=1）沿用默认值不打断；其余交互安装允许修改限速
+    if is_protocol_enabled hy2 && [ "${HY2_BW_ASKED:-0}" != 1 ] && [ "${SKIP_NODE_NAME_PROMPT:-0}" != 1 ] \
+        && [ "$HY2_BW_FROM_ENV" != 1 ] && [ -t 0 ]; then
+        prompt_hy2_bandwidth
+    fi
     if is_protocol_enabled reality; then [ -n "$REALITY_PORT" ] || REALITY_PORT="$DEFAULT_REALITY_PORT"; validate_port "$REALITY_PORT" 'Reality TCP 端口'; fi
     if is_protocol_enabled hy2; then [ -n "$HY2_PORT" ] || HY2_PORT="$DEFAULT_HY2_PORT"; validate_port "$HY2_PORT" 'Hysteria2 UDP 端口'; fi
     if is_protocol_enabled reality && is_protocol_enabled hy2 && [ "$REALITY_PORT" = "$HY2_PORT" ]; then die 'Reality TCP 和 Hysteria2 UDP 不能使用同一个端口。'; fi
@@ -1426,6 +1534,14 @@ prepare_install() {
         validate_port "$CERT_HTTP_PORT" '证书验证端口'
     fi
     if [ "$CERT_MODE" = domain ]; then validate_domain "$CERT_DOMAIN" || die "证书域名格式无效：$CERT_DOMAIN"; fi
+    if is_protocol_enabled hy2; then
+        [ -n "$HY2_UPLOAD_MBPS" ] || HY2_UPLOAD_MBPS="$DEFAULT_HY2_UPLOAD_MBPS"
+        [ -n "$HY2_DOWNLOAD_MBPS" ] || HY2_DOWNLOAD_MBPS="$DEFAULT_HY2_DOWNLOAD_MBPS"
+        is_valid_mbps "$HY2_UPLOAD_MBPS" || die "Hysteria2 上传限速必须是 1-100000 的整数（Mbps）：$HY2_UPLOAD_MBPS"
+        is_valid_mbps "$HY2_DOWNLOAD_MBPS" || die "Hysteria2 下载限速必须是 1-100000 的整数（Mbps）：$HY2_DOWNLOAD_MBPS"
+    else
+        HY2_UPLOAD_MBPS=''; HY2_DOWNLOAD_MBPS=''
+    fi
     install_base_packages; install_sing_box; SING_BOX="$(command -v sing-box)"; SING_BOX_PATH="$SING_BOX"
     # 选择节点地址族；同时存在 IPv4 和公网 IPv6 时交给用户选择（可选双栈同时监听）。
     prompt_ip_family
@@ -1542,6 +1658,8 @@ restore_state_install_defaults() {
         _v="$(read_state_value CERT_HTTP_PORT)"; [ -n "$_v" ] && CERT_HTTP_PORT="$_v"
         CERT_DOMAIN="$(read_state_value CERT_DOMAIN)"
         if [ "$CERT_MODE" = domain ] && [ -z "$CERT_DOMAIN" ]; then CERT_MODE=self; fi
+        [ -n "$HY2_UPLOAD_MBPS" ] || HY2_UPLOAD_MBPS="$(read_state_value HY2_UPLOAD_MBPS)"
+        [ -n "$HY2_DOWNLOAD_MBPS" ] || HY2_DOWNLOAD_MBPS="$(read_state_value HY2_DOWNLOAD_MBPS)"
     fi
     return 0
 }
@@ -1560,6 +1678,7 @@ usage() {
   install [both|reality|hy2] [Reality端口] [Hy2端口]   安装；无参数时进入交互安装
   status                                                查看运行状态、监听端口与安装信息
   manage                                                服务开启 / 关闭 / 重启菜单
+  bandwidth                                             修改 Hysteria2 上传/下载限速
   nodes                                                 查看节点导入链接与客户端配置
   upgrade                                               升级 sing-box 与本脚本
   uninstall                                             完全卸载
@@ -1571,6 +1690,9 @@ usage() {
   PUBLIC_IP=地址        覆盖公网地址检测结果
   LISTEN_BOTH=1         同时监听 IPv4 与 IPv6（双栈，需公网 v4 与 v6 均可用）
   REALITY_SNI=域名      指定 Reality 握手域名（默认 academy.nvidia.com）
+  HY2_UPLOAD_MBPS=50    Hysteria2 上传限速（客户端视角，默认 50）
+  HY2_DOWNLOAD_MBPS=150 Hysteria2 下载限速（客户端视角，默认 150）
+  HY2_MASQUERADE=URL    未认证流量伪装的网站（默认 https://news.ycombinator.com/，留空关闭）
   REMOTE_SCRIPT_URL=URL 指定脚本升级地址
   ACME_HTTP_PORT=端口   预填证书 HTTP 验证端口
   NODE_REGION_CODE=US    直接指定节点地区码（跳过地区识别与确认）
@@ -1613,6 +1735,7 @@ case "${1:-}" in
     nodes|node|view|show) view_nodes ;;
     status|state|check) show_status ;;
     manage|service) manage_services ;;
+    bandwidth|speed) change_hy2_bandwidth ;;
     upgrade|update) upgrade_all ;;
     help|-h|--help) usage ;;
     '') show_menu ;;

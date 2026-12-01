@@ -57,6 +57,8 @@ singbox
 | `REALITY_SNI` | 指定 Reality 握手域名（默认 `academy.nvidia.com`） |
 | `ACME_HTTP_PORT` | 预填证书 HTTP 验证端口 |
 | `REMOTE_SCRIPT_URL` | 指定脚本升级地址 |
+| `HY2_UPLOAD_MBPS` / `HY2_DOWNLOAD_MBPS` | Hysteria2 上传 / 下载限速（Mbps，客户端视角） |
+| `HY2_MASQUERADE` | 未认证流量伪装的站点 URL，留空关闭 |
 | `NODE_REGION_CODE` | 直接指定节点地区码（如 `US`），跳过地区识别与确认 |
 | `NODE_REGION_EMOJI` | 覆盖节点名称前缀（国旗 / 表情，可选） |
 | `NODE_NAME_EXTRA` | 直接指定名称中的自定义部分（如 `家宽`），跳过询问 |
@@ -96,7 +98,9 @@ singbox
 
 两个协议现在可以独立管理，不再必须一起启动或停止。
 
-Reality 握手域名默认 `academy.nvidia.com`；自定义安装时可选择 `academy.nvidia.com`（默认）、`bing.com`、`tools.yanjie233.top` 或输入自定义域名（也支持直接输入域名），重装时回填上次使用的域名。运行前设置 `REALITY_SNI=域名` 可直接指定，交互中不再回填。
+Reality 握手域名默认 `academy.nvidia.com`；自定义安装时可选择 `academy.nvidia.com`（默认）、`bing.com`、`tools.yanjie233.top`、`deb.debian.org` 或输入自定义域名（也支持直接输入域名），重装时回填上次使用的域名。运行前设置 `REALITY_SNI=域名` 可直接指定，交互中不再回填。
+
+握手站点要求：支持 TLS 1.3、ALPN `h2`、非 CDN 泛播且与自己 VPS 地区接近的普通 HTTPS 站点。`deb.debian.org` 由 Fastly 承载，多地区 Anycast，证书由 ISRG（Let's Encrypt）签发，适合做 Reality 目标。
 
 端口可以留空：交互安装回车使用默认值或上次安装的值；输入 `y` 确认才会覆盖已有安装（重新生成密钥、证书与节点链接），否则取消安装。
 
@@ -114,9 +118,24 @@ Reality 握手域名默认 `academy.nvidia.com`；自定义安装时可选择 `a
 - ACME 账户邮箱
 - HTTP 验证端口，可自定义，默认 `80`；也可通过环境变量 `ACME_HTTP_PORT` 预填
 
+Hysteria2 的 TLS 固定协商 ALPN `h3`（HTTP/3）。未通过认证的探测流量会被转发到伪装站点（默认 `https://news.ycombinator.com/`，可用 `HY2_MASQUERADE` 更换，留空则回到 sing-box 默认的 404），避免直接暴露“这是一台 Hysteria2 服务器”。
+
 验证端口必须能从公网访问；如果前面有端口转发，请把公网验证端口转发到脚本设置的本地端口。交互安装时直接输入端口即可，回车使用当前值或默认值 `80`。证书申请失败时脚本会停止，不会用不完整证书启动 Hysteria2。
 
 acme.sh 以 `--no-cron` 方式安装，脚本会另行写入一条每日 `03:17` 的 crontab 任务执行 `acme.sh --cron` 自动续期（日志写入 `/var/log/sing-box-lite-acme.log`，超过 1 MB 自动截断），卸载时会删除该任务。若机器没有 crontab，脚本会提示需要手动续期。
+
+## Hysteria2 限速
+
+Hysteria2 使用 Brutal 拥塞控制，需要显式带宽才有意义。脚本默认按客户端视角设置：
+
+- 上传 **50 Mbps**（客户端 → 服务器）
+- 下载 **150 Mbps**（服务器 → 客户端）
+
+自定义安装、`install` 子命令会依次询问这两项，**直接回车使用默认值（首次）或上次值（重装）**，输入 1-100000 的整数即可修改；一键快捷安装沿用默认值不打断。安装后可随时在菜单 3 里选 `10)` 或执行 `singbox bandwidth` 修改，脚本会同步更新服务端配置、客户端模板、节点链接备注与 `state.env`，然后重启 Hysteria2。
+
+方向对应关系（易错点）：sing-box 的 `up_mbps` / `down_mbps` 是**本机发送 / 接收**，所以服务端写入 `up_mbps = 下载值`、`down_mbps = 上传值`；客户端模板则按客户端视角 `up = 上传`、`down = 下载`。
+
+也可以用环境变量直接给定，跳过询问：`HY2_UPLOAD_MBPS=50 HY2_DOWNLOAD_MBPS=150`。
 
 ## 服务管理
 
@@ -133,6 +152,7 @@ acme.sh 以 `--no-cron` 方式安装，脚本会另行写入一条每日 `03:17`
 开启 Reality / 关闭 Reality / 重启 Reality
 开启 Hysteria2 / 关闭 Hysteria2 / 重启 Hysteria2
 开启全部 / 关闭全部 / 重启全部
+修改 Hysteria2 限速
 ```
 
 脚本优先使用 systemd；Alpine 等环境使用 OpenRC。
